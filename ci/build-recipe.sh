@@ -16,8 +16,8 @@ cd "$pdir"
 # 抓來源：解析 source=() 檔名 → URL 表查 URL（$pkgname/$pkgver 都要展開）
 pv=$(sed -n 's/^pkgver=//p' PKGBUILD | head -1)
 pn=$(sed -n 's/^pkgname=//p' PKGBUILD | head -1 | tr -d '"()' | awk '{print $1}')
-ROOT="$root" python3 - "$pv" "$pn" <<'PY'
-import re,sys,json,os,subprocess
+ROOT="$root" python3 - "$pv" "$pn" <<'PY' || exit 1
+import hashlib,re,sys,json,os,subprocess,tempfile
 pv,pn=sys.argv[1],sys.argv[2]
 urls=json.load(open(os.environ.get("URLS", os.path.join(os.environ["ROOT"], "ci/sources.urls.json"))))
 t=open("PKGBUILD",encoding="utf-8").read()
@@ -38,19 +38,31 @@ for s in srcs:
         rest=u.split("ftpmirror.gnu.org/",1)[1]
         cands += ["https://ftp.gnu.org/gnu/"+rest,
                   "https://mirrors.kernel.org/gnu/"+rest]
-    ok=False; last=""
+    if u.startswith("https://download.savannah.gnu.org/releases/"):
+        path=u.split("/releases/",1)[1]
+        cands += ["https://download-mirror.savannah.gnu.org/releases/"+path,
+                  "https://mirror.csclub.uwaterloo.ca/nongnu/"+path,
+                  "https://mirror.netcologne.de/savannah/"+path]
+    # updpkgsums 會重算校驗，先核對已知的 man-db 發行檔再交給它。
+    known={"man-db-2.13.3.tar.xz": "7c10ac705433c740af91264fc29eee471090ead63a408541ab9736284a8c9deb"}
     for uu in cands:
-        print("wget:",uu)
-        base=os.path.basename(uu)
-        subprocess.run(["rm","-f",base])
-        r=subprocess.run(["curl","-fsSLO","--retry","4","--retry-delay","3",
-                          "--connect-timeout","20",uu])
-        if r.returncode==0:
-            if base!=s: os.rename(base,s)
-            ok=True; break
-        last=uu
-    if not ok:
-        print("下載失敗（含鏡像）:",last); sys.exit(1)
+        print("wget:",uu,flush=True)
+        with tempfile.NamedTemporaryFile(dir=".",delete=False) as tmp:
+            temp=tmp.name
+        try:
+            r=subprocess.run(["curl","-fsSL","--retry","4","--retry-delay","3",
+                              "--connect-timeout","20","-o",temp,uu])
+            if r.returncode or not os.path.getsize(temp): continue
+            if s in known:
+                with open(temp,"rb") as f:
+                    if hashlib.sha256(f.read()).hexdigest()!=known[s]:
+                        print("校驗失敗:",s); continue
+            os.replace(temp,s)
+            break
+        finally:
+            if os.path.exists(temp): os.unlink(temp)
+    else:
+        print("下載失敗（含鏡像）:",s); sys.exit(1)
 PY
 chown -R builder . 2>/dev/null || true
 # /usr/local/bin 放 znver3 編譯器外掛；su 會重建 PATH，這裡明確帶過去，
