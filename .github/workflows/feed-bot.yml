@@ -11,9 +11,14 @@ on:
         description: "只建指定套件（逗號分隔，例：gcc,expect）；留空＝全量重建 91 包並發佈 feed"
         type: string
         default: ""
+      recover_run:
+        description: "從本倉完整建置成功、發布失敗的 run 重新發布 feed"
+        type: string
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 # 同一時刻只跑一輪：排程與 push/dispatch 重疊時取消舊的，
 # 避免 91 包 LFS 全量重建跑兩遍、發佈端互相覆蓋（2026-11-16 實錘：兩輪並行到 openssl 65/91）。
@@ -36,9 +41,15 @@ jobs:
       - name: 掃描上游並產生 per-package matrix
         id: matrix
         env:
-          FORCE: ${{ inputs.force }}
           ONLY: ${{ inputs.only }}
+          RECOVER_RUN: ${{ inputs.recover_run }}
         run: |
+          if [ -n "$RECOVER_RUN" ]; then
+            test -z "$ONLY" || { echo 'recover_run and only are mutually exclusive'; exit 1; }
+            case "$RECOVER_RUN" in *[!0-9]*) exit 1 ;; esac
+            printf 'packages=[]\ncount=0\npublishable=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           args=()
           # 預設全量重建 91 包；只有在 only 指定時才縮小範圍（驗證模式，不發佈）。
           if [ -n "${ONLY:-}" ]; then args+=(--only "$ONLY"); else args+=(--all); fi
@@ -221,48 +232,85 @@ jobs:
   publish:
     needs: [prepare, build]
     # --only 驗證模式不發 feed，避免兩包就把完整 mlfs-core.db 覆寫掉。
-    if: needs.build.result == 'success' && needs.prepare.outputs.publishable == 'true'
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.publishable == 'true' && (needs.build.result == 'success' || inputs.recover_run != '') }}
     runs-on: ubuntu-latest
     container:
       image: artixlinux/artixlinux:base-devel
     steps:
       - name: 系統準備（repo-add／gh）
         run: |
-          pacman -Syu --noconfirm --needed git coreutils pacman pacman-contrib github-cli
+          pacman -Syu --noconfirm --needed git coreutils pacman pacman-contrib github-cli python jq
       - uses: actions/checkout@v7
         with:
           ref: apk
       - name: 下載全部套件 artifact
+        if: inputs.recover_run == ''
         uses: actions/download-artifact@v8
         with:
           pattern: pkg-*
           path: feed
           merge-multiple: true
-      - name: 讓容器內 gh 可讀取 checkout 的 Git 資料
+
+      - name: 核對可回補的完整建置
+        if: inputs.recover_run != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RECOVER_RUN: ${{ inputs.recover_run }}
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git config --global --add safe.directory /github/workspace
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$RECOVER_RUN"
+          gh api "$endpoint" | jq -e '
+            .path == ".github/workflows/feed-bot.yml" and .head_branch == "apk" and .status == "completed"
+          ' > /dev/null
+          gh api --paginate --slurp "$endpoint/jobs?per_page=100" > recovery-jobs.json
+          gh api --paginate --slurp "$endpoint/artifacts?per_page=100" > recovery-artifacts.json
+          jq -e --slurpfile inventory recovery-artifacts.json '
+            [.[].jobs[]] as $jobs |
+            [$jobs[] | select(.name | startswith("build "))] as $builds |
+            [$inventory[0][].artifacts[] | select(.name | startswith("pkg-"))] as $artifacts |
+            any($jobs[]; .name == "publish" and .conclusion == "failure") and
+            ($builds | length > 0 and all(.conclusion == "success")) and
+            ($artifacts | all(.expired == false)) and
+            ([$builds[].name | capture("^build (?<name>[^ ]+) ").name | "pkg-" + .] | sort) ==
+            ([$artifacts[].name] | sort)
+          ' recovery-jobs.json > /dev/null
+
+      - name: 下載待回補的套件 artifact
+        if: inputs.recover_run != ''
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.recover_run }}
+          pattern: pkg-*
+          path: feed
+          merge-multiple: true
+
+      - name: 取得已驗證的 Release 發布程式
+        uses: actions/checkout@v7
+        with:
+          repository: Capricornus007/repo
+          ref: 3f907e7c1b75bd6ade24484b35764ec0e87f2d62
+          path: .release-publisher
+          persist-credentials: false
 
       - name: 合併成 feed 併發佈 release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REPO_RELEASE_TAG: current-mlfs-repo
         run: |
           mkdir -p feed
           ( cd feed && repo-add mlfs-core.db.tar.zst *.pkg.tar.zst )
           # pacman always requests <repo>.db, while repo-add names the archive
           # <repo>.db.tar.zst. Publish an explicit alias for both databases.
           cp --remove-destination -f feed/mlfs-core.db.tar.zst feed/mlfs-core.db
-          [ -f feed/mlfs-core.files.tar.zst ] && \
-            cp --remove-destination -f feed/mlfs-core.files.tar.zst feed/mlfs-core.files || true
+          cp --remove-destination -f feed/mlfs-core.files.tar.zst feed/mlfs-core.files
           sha256sum feed/*.pkg.tar.zst > feed/SHA256SUMS
           # release 不一定已存在；只 upload 會 404（2026-11-08 實錘：0 個 release）
-          gh release view current-mlfs-repo >/dev/null 2>&1 || \
-            gh release create current-mlfs-repo --title 'MLFS core feed' \
+          if ! gh release view "$REPO_RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create "$REPO_RELEASE_TAG" --repo "$GH_REPO" --title 'MLFS core feed' \
               --notes 'feed-bot 自動發佈（mlfs-core）' --latest=false
-          gh release upload current-mlfs-repo \
-            feed/mlfs-core.db feed/*.pkg.tar.zst feed/SHA256SUMS --clobber
-          gh release upload current-mlfs-repo feed/mlfs-core.files --clobber 2>/dev/null || true
+          fi
+          python3 -B ci/publish-feed.py feed .release-publisher/ci/publish-repo.py
 
   # ── 4. 總表：不管成功失敗都產出，保留原本的 job summary ──────────────
   summary:
